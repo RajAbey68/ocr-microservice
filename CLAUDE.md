@@ -25,11 +25,15 @@ pipeline**, however small it looks from in here.
 
 ## The four things that actually bite
 
-**1. Quota is the #1 failure mode.** A free-tier `GEMINI_API_KEY` allows ≈20 req/min.
-Bulk imports blow through it and get `429 RESOURCE_EXHAUSTED`. This has already caused a
-production incident (2026-07-29, BookLets: 225 receipts reported unreadable when the key
-had simply run out). **If a caller reports mass failure, check for `429` in the body
-before suspecting the images.**
+**1. Quota is the #1 failure mode.** A free-tier `GEMINI_API_KEY` is quota-limited and
+bulk imports blow through it, getting `429 RESOURCE_EXHAUSTED`. Limits are per Google
+Cloud *project*, vary by *model*, apply across several *dimensions* at once (RPM / TPM /
+RPD) and change — so read the live figure from the `429` body or AI Studio rather than
+assuming one. (The 2026-07-29 incident body reported `limit: 20, model:
+gemini-3.5-flash`; BookLets called 225 receipts unreadable when the key had simply run
+out.) **If a caller reports mass failure, check for `429` in the body before suspecting
+the images.** Caller-side pacing helps but cannot raise a quota — the fix is a
+billing-enabled key.
 
 **2. Upstream errors are re-wrapped as our 500.** `extractText` throws with the upstream
 status embedded in the *message*, and `app.ts` returns that as `500 { error }`. So an
@@ -57,8 +61,13 @@ will fail — that needs a provider adapter, not an env change.
   preferences: Sinhala transliterated for vendor names but preserved in script for chat
   text; an unreadable date must be `""` and never guessed; `totalAmount` must be a number.
   Changing prompt wording changes ledger data — treat it as a behavioural change.
-- **`confidence` is load-bearing.** BookLets stores it as `agentConfidence` on the
-  journal entry and gates on it. Don't fabricate or flatten it.
+- **`confidence` is load-bearing — and there are two of them.** The authoritative value
+  is the one *inside* the `text` JSON (the model's own estimate); BookLets parses it,
+  clamps it to [0, 1] and stores it as `agentConfidence` on the journal entry, which is
+  what gets gated on. The response's **top-level** `confidence` is a hardcoded constant
+  (`0.9` for receipts, `0.95` for text) and says nothing about the extraction — it is
+  read only as a fallback when `JSON.parse(text)` fails. Don't fabricate or flatten the
+  inner value, and don't let a caller gate on the outer one.
 - **Never log or echo `GEMINI_API_KEY`.** It sits in a query string; keep it out of error
   messages and logs.
 - `npm run test:harness` makes **real API calls** and spends real quota.

@@ -10,11 +10,21 @@ Deployed on Vercel at **https://ocr-microservice-gamma.vercel.app**.
 ## ⚠️ Read this first: the free-tier quota trap
 
 **This service calls Google's Generative Language API with its own `GEMINI_API_KEY`.
-If that key is on the FREE TIER, it allows roughly 20 requests per minute.**
+On the FREE TIER that key is quota-limited, and a bulk import will exhaust it.**
 
-A bulk import of a few hundred images exhausts that in seconds, and every request after
-it returns `429 RESOURCE_EXHAUSTED`. The extraction itself is *fine* — the same image
-that fails under load succeeds seconds later at high confidence.
+Quotas are **per Google Cloud project** (not per key — extra keys in the same project
+add nothing), vary **by model**, apply across **several dimensions at once** (requests
+per minute, tokens per minute, requests per day), and **change over time**. So treat any
+specific number here as an observation, not a law:
+
+> During the 2026-07-29 incident the response body reported
+> `limit: 20, model: gemini-3.5-flash` on the
+> `generate_content_free_tier_requests` metric. **Check the actual `429` body and
+> Google AI Studio for the live figure** rather than assuming that still holds.
+
+Whatever the exact number, a bulk import of a few hundred images exhausts it quickly and
+subsequent requests return `429 RESOURCE_EXHAUSTED`. The extraction itself is *fine* —
+the same image that fails under load succeeds seconds later at high confidence.
 
 This has already caused one production incident:
 
@@ -26,8 +36,13 @@ This has already caused one production incident:
 **If a caller reports mass OCR failure, check for `429` / `RESOURCE_EXHAUSTED` in the
 response body BEFORE suspecting the images.**
 
-The fix is to point `GEMINI_API_KEY` at a **billing-enabled** Google Cloud project.
-Pacing and retries on the caller side make a large import slow; they cannot make it fit.
+The fix is to point `GEMINI_API_KEY` at a **billing-enabled** Google Cloud project, which
+raises the limits automatically.
+
+Caller-side pacing and retries **do** help — they are why a throttled BookLets import now
+stops cleanly and resumes instead of failing every remaining receipt — but they cannot
+raise the quota. Against a per-*day* limit in particular, pacing only spreads the same
+work across a wall it will still hit.
 
 ---
 
@@ -103,6 +118,25 @@ and why every downstream entry lands as DRAFT rather than POSTED.
 > is part of why the outage above went unnoticed. `{ extraction }` is BookLets' *internal*
 > shape, built after it parses `text`. Do not confuse the two.
 
+> ### ⚠️ There are TWO `confidence` values, and only the inner one means anything
+>
+> Note the example above: top-level `0.9`, inner `1.0`. They are **not** the same number
+> and they are **not** interchangeable.
+>
+> | | Where | Value in `receipt` mode | Meaning |
+> |---|---|---|---|
+> | **Inner** — `JSON.parse(text).confidence` | inside the `text` string | the model's own 0.0–1.0 estimate | **authoritative.** How sure the model is about *this* extraction |
+> | **Outer** — `response.confidence` | top level | **hardcoded `0.9`**, always | carries no information about the extraction. It is a constant |
+>
+> **Use the inner value.** BookLets does: it parses `text`, clamps
+> `extraction.confidence` to [0, 1], and stores it as `agentConfidence` on the journal
+> entry — which is what gets gated on. The outer value is consulted *only* as a fallback
+> when `JSON.parse(text)` fails, i.e. when there is no inner value to have.
+>
+> Gating a financial decision on the outer `0.9` would mean treating every receipt as
+> equally trustworthy, including ones the model flagged as guesses. In `text` mode the
+> outer value is likewise a constant (`0.95`).
+
 Parsed `text` in `receipt` mode:
 
 | Field | Type | Notes |
@@ -111,7 +145,7 @@ Parsed `text` in `receipt` mode:
 | `date` | string | `YYYY-MM-DD`, or `""` when not visible/ambiguous — never guessed |
 | `totalAmount` | number | Not a string. `0` means "could not read" |
 | `categorySuggestion` | string | One of: Groceries, Dining, Utilities, Transport, Office Supplies, Accommodation, Healthcare, Entertainment, Other |
-| `confidence` | number | 0.0–1.0, the model's own certainty |
+| `confidence` | number | 0.0–1.0, the model's own certainty. **This is the authoritative one** — see the box above; the response's top-level `confidence` is a constant |
 
 In `text` mode, `text` is the raw extracted text. Sinhala is returned **in Sinhala
 script**, not transliterated and not translated.
@@ -160,9 +194,11 @@ npm run test:harness        # manual OCR harness (makes real API calls)
 ```
 
 ```bash
+# `base64 | tr -d '\n'` rather than `base64 -w0`: the -w flag is GNU coreutils and
+# macOS base64 rejects it. This form works on both.
 curl -X POST http://localhost:3099/ocr \
   -H 'content-type: application/json' \
-  -d '{"imageBase64":"'"$(base64 -w0 receipt.jpg)"'","mode":"receipt"}'
+  -d '{"imageBase64":"'"$(base64 < receipt.jpg | tr -d '\n')"'","mode":"receipt"}'
 ```
 
 ## Deployment
