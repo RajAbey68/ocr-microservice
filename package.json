@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@google/generative-ai": "^0.21.0",
-    "express": "^4.21.0",
+    "express": "^4.22.3",
     "pdf-parse": "^1.1.1",
     "serverless-http": "^4.0.0",
     "sharp": "^0.33.5"
